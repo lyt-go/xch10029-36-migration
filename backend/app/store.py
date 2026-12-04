@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import sqlite3
 
-from app.seed import SEED_ROWS
+from app.seed import SEED_CONFIG, SEED_ROWS
 
 
 class Store:
@@ -19,11 +19,21 @@ class Store:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS modules (name TEXT PRIMARY KEY, records TEXT NOT NULL)"
             )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+            )
             db.executemany(
                 "INSERT OR IGNORE INTO modules VALUES (?,?)",
                 [
                     (name, json.dumps(rows, ensure_ascii=False))
                     for name, rows in SEED_ROWS.items()
+                ],
+            )
+            db.executemany(
+                "INSERT OR IGNORE INTO config VALUES (?,?)",
+                [
+                    (key, json.dumps(value, ensure_ascii=False))
+                    for key, value in SEED_CONFIG.items()
                 ],
             )
 
@@ -51,6 +61,38 @@ class Store:
             "SELECT records FROM modules WHERE name=?", (module,)
         ).fetchone()
         return json.loads(row[0]) if row else []
+
+    def get_config(self, key, default=None):
+        """读取全局配置（如金额账版本），重启后仍可恢复。"""
+        with closing(self.connect()) as db:
+            row = db.execute(
+                "SELECT value FROM config WHERE key=?", (key,)
+            ).fetchone()
+        if row is None:
+            return default
+        return json.loads(row[0])
+
+    def set_config(self, key, value):
+        """写入全局配置，独立于模块事务，保证版本切换与回切都落盘。
+
+        若调用方已处于模块写事务内，则复用同一连接，与业务记录在同一事务提交。
+        """
+        payload = json.dumps(value, ensure_ascii=False)
+        active = self.active.get()
+        if active:
+            db, _module, _records = active
+            db.execute(
+                "INSERT INTO config(key, value) VALUES(?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, payload),
+            )
+            return
+        with closing(self.connect()) as db, db:
+            db.execute(
+                "INSERT INTO config(key, value) VALUES(?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, payload),
+            )
 
     def module_names(self):
         return sorted(SEED_ROWS)
